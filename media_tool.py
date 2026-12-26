@@ -26,6 +26,8 @@ IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+DOWNLOAD_THREADS = "2"    # default parallel fragments per download (yt-dlp -N)
+THREAD_CHOICES = [2, 4, 8, 10, 16]
 VIDEO_TYPES = [
     ("Video / audio files",
      "*.mp4 *.mkv *.avi *.mov *.webm *.flv *.wmv *.m4v *.ts *.mpg *.mpeg *.3gp *.mp3 *.m4a *.wav *.flac"),
@@ -78,13 +80,69 @@ def probe(path):
     return info
 
 
-def unique_path(base, ext):
+def unique_path(base, ext, taken=()):
     path = f"{base}.{ext}"
     n = 1
-    while os.path.exists(path):
+    while os.path.exists(path) or path in taken:
         path = f"{base}_{n}.{ext}"
         n += 1
     return path
+
+
+KNOWN_EXT = {".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".opus", ".ogg", ".wav", ".aac", ".flac",
+             ".jpg", ".jpeg", ".png", ".gif", ".webp", ".flv", ".mov", ".ts", ".avi", ".m4v",
+             ".part", ".ytdl", ".json", ".txt", ".vtt", ".srt"}
+_FORMAT_EXT = (("mp4", ".mp4"), ("matroska", ".mkv"), ("webm", ".webm"), ("mpegts", ".ts"),
+               ("flv", ".flv"), ("avi", ".avi"), ("mp3", ".mp3"), ("ogg", ".ogg"), ("wav", ".wav"))
+
+
+def detect_extension(path):
+    """Look inside a file with ffprobe and return the right extension, or None."""
+    ffprobe = find_tool("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        out = subprocess.run(
+            [ffprobe, "-v", "error", "-print_format", "json",
+             "-show_entries", "format=format_name:stream=codec_type", path],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=NO_WINDOW).stdout
+        data = json.loads(out)
+    except Exception:
+        return None
+    kinds = {s.get("codec_type") for s in data.get("streams", [])}
+    fmt = (data.get("format") or {}).get("format_name", "")
+    if not kinds & {"video", "audio"}:
+        return None
+    for key, ext in _FORMAT_EXT:
+        if key in fmt:
+            return ext
+    if "video" in kinds:
+        return ".mp4"
+    return ".m4a"
+
+
+def fix_missing_extensions(folder, before):
+    """Files created by a download that have no usable extension get the right one.
+    Returns a list of (old_name, new_name)."""
+    renamed = []
+    for name in sorted(set(os.listdir(folder)) - before):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        if os.path.splitext(name)[1].lower() in KNOWN_EXT:
+            continue
+        ext = detect_extension(path)
+        if not ext:
+            continue
+        stem = name[: -len(".unknown_video")] if name.endswith(".unknown_video") else name
+        target = unique_path(os.path.join(folder, stem), ext.lstrip("."))
+        try:
+            os.rename(path, target)
+            renamed.append((name, os.path.basename(target)))
+        except OSError:
+            pass
+    return renamed
 
 
 def fmt_bytes(b):
@@ -160,6 +218,8 @@ CONVERT = {
     "MP4  (H.265 / HEVC)":           ("mp4",  lambda p: MAP_AV + make_x265(p) + AAC_HQ + ["-movflags", "+faststart"]),
     "MKV  (H.264, keeps subtitles)": ("mkv",  lambda p: MAP_AV + ["-map", "0:s?"] + make_x264(p) + AAC_HQ + ["-c:s", "copy"]),
     "MKV  (H.265, keeps subtitles)": ("mkv",  lambda p: MAP_AV + ["-map", "0:s?"] + make_x265(p) + AAC_HQ + ["-c:s", "copy"]),
+    "MP4  (Fast copy, no re-encoding)": ("mp4", lambda p: MAP_AV + ["-c", "copy", "-movflags", "+faststart"]),
+    "MKV  (Fast copy, no re-encoding)": ("mkv", lambda p: MAP_AV + ["-map", "0:s?", "-c", "copy"]),
     "WEBM (VP9)":                    ("webm", lambda p: MAP_AV + ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0",
                                                                    "-c:a", "libopus", "-b:a", "128k"]),
     "AVI  (MPEG-4)":                 ("avi",  lambda p: MAP_AV + ["-c:v", "mpeg4", "-q:v", "4",
@@ -184,7 +244,7 @@ QUALITIES = ["Best available", "2160p", "1440p", "1080p", "720p", "480p", "360p"
 # "Other sites" media types -> yt-dlp arguments
 OTHER_MEDIA = [
     ("Video (best quality)",
-     ["-f", "bv*+ba/b", "--merge-output-format", "mp4"]),
+     ["-f", "bv*+ba/b", "--merge-output-format", "mp4", "--remux-video", "mp4"]),
     ("Audio only (MP3)",
      ["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0"]),
     ("Image / thumbnail",
@@ -192,18 +252,19 @@ OTHER_MEDIA = [
     ("GIF (falls back to video if no GIF exists)",
      ["-f", "b[ext=gif]/bv*+ba/b", "--merge-output-format", "mp4"]),
     ("Everything (video + thumbnail)",
-     ["--write-thumbnail", "--merge-output-format", "mp4"]),
+     ["--write-thumbnail", "--merge-output-format", "mp4", "--remux-video", "mp4"]),
 ]
 
 
-def build_youtube_cmd(ytd, ffmpeg, folder, urls, mode, quality, prefer_h264, live, custom_name=""):
+def build_youtube_cmd(ytd, ffmpeg, folder, urls, mode, quality, prefer_h264, live, custom_name="",
+                      threads=DOWNLOAD_THREADS):
     """yt-dlp command for the YouTube tab. live=True adds --newline for UI parsing."""
     if custom_name:
         out_tmpl = f"{custom_name}.%(ext)s"
     else:
         out_tmpl = "%(playlist_title&{}/|)s%(title)s.%(ext)s"
     cmd = list(ytd) + (["--newline"] if live else []) + [
-        "--ignore-errors", "--no-warnings", "-P", folder,
+        "--ignore-errors", "--no-warnings", "-N", str(threads), "-P", folder,
         "-o", out_tmpl]
     if ffmpeg:
         cmd += ["--ffmpeg-location", os.path.dirname(ffmpeg) or "."]
@@ -220,14 +281,15 @@ def build_youtube_cmd(ytd, ffmpeg, folder, urls, mode, quality, prefer_h264, liv
     return cmd + list(urls)
 
 
-def build_other_cmd(ytd, ffmpeg, folder, urls, media_index, live, custom_name=""):
+def build_other_cmd(ytd, ffmpeg, folder, urls, media_index, live, custom_name="",
+                    threads=DOWNLOAD_THREADS):
     """yt-dlp command for the Other-sites tab: best quality chosen by yt-dlp itself."""
     if custom_name:
         out_tmpl = f"{custom_name}.%(ext)s"
     else:
         out_tmpl = "%(title).150s [%(id)s].%(ext)s"
     cmd = list(ytd) + (["--newline"] if live else []) + [
-        "--ignore-errors", "--no-warnings", "-P", folder,
+        "--ignore-errors", "--no-warnings", "-N", str(threads), "-P", folder,
         "-o", out_tmpl]
     if ffmpeg:
         cmd += ["--ffmpeg-location", os.path.dirname(ffmpeg) or "."]
@@ -240,6 +302,39 @@ def resolve_ffmpeg_args(args, allow_copy, info):
     if allow_copy and info["vcodec"] == "h264" and info["pix_fmt"] == "yuv420p":
         return MAP_AV + ["-c:v", "copy"] + AAC_HQ + ["-movflags", "+faststart"], True
     return args, False
+
+
+def parse_time(text):
+    """'1:30:05', '12:30' or '95.5' -> seconds. Blank -> None. Invalid -> ValueError."""
+    text = text.strip()
+    if not text:
+        return None
+    if not re.fullmatch(r"\d+(:\d{1,2}){0,2}(\.\d+)?", text):
+        raise ValueError(text)
+    secs = 0.0
+    for part in text.split(":"):
+        secs = secs * 60 + float(part)
+    return secs
+
+
+def trim_input_args(trim):
+    """ffmpeg input options for a (start, end) trim; placed before -i."""
+    start, end = trim
+    args = []
+    if start:
+        args += ["-ss", f"{start:.3f}"]
+    if end is not None:
+        args += ["-t", f"{end - (start or 0):.3f}"]
+    return args
+
+
+def output_path(src, folder, suffix, ext, taken):
+    """Output file in `folder` (next to the source if blank). `taken` = names of earlier jobs."""
+    folder = folder or os.path.dirname(src)
+    stem = os.path.splitext(os.path.basename(src))[0]
+    path = unique_path(os.path.join(folder, stem + suffix), ext, taken)
+    taken.add(path)
+    return path
 
 
 # --------------------------------------------------------------------- app
@@ -255,7 +350,7 @@ class App:
         x = (sw - w) // 2
         y = max(0, (sh - h) // 2 - 20)
         root.geometry(f"{w}x{h}+{x}+{y}")
-        root.minsize(680, min(600, h))
+        root.minsize(680, min(480, h))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.q = queue.Queue()
@@ -298,36 +393,27 @@ class App:
         ttk.Label(top, text="(CMD Mode opens a real console window with raw tool output)",
                   foreground="gray").pack(side="left")
 
-        main = ttk.Notebook(self.root)
-        main.pack(fill="both", expand=True, padx=8, pady=(6, 4))
+        self._scroll_areas = []
 
-        self.tab_dl = ttk.Frame(main, padding=6)
-        self.tab_conv = ttk.Frame(main, padding=6)
-        main.add(self.tab_dl, text="  Download  ")
-        main.add(self.tab_conv, text="  Convert  ")
+        # Footer and status panel are packed BEFORE the tabs, so a small window
+        # shrinks the tabs and never cuts these off.
+        footer = ttk.Frame(self.root, padding=(8, 2, 8, 6))
+        footer.pack(side="bottom", fill="x")
+        ttk.Label(footer, text="Built by Utkarsh  ·  © 2026",
+                  font=("", 10, "bold"), foreground="#1a6fcc").pack(side="right")
+        ttk.Label(footer, text="Media Tool — Made by Utkarsh",
+                  font=("", 9), foreground="#555").pack(side="left")
 
-        self.build_download_tab()
+        bottom = ttk.Frame(self.root, padding=(10, 0, 10, 2))
+        bottom.pack(side="bottom", fill="x")
 
-        inner = ttk.Notebook(self.tab_conv)
-        inner.pack(fill="both", expand=True)
-        self.tab_convert = ttk.Frame(inner, padding=10)
-        self.tab_compress = ttk.Frame(inner, padding=10)
-        inner.add(self.tab_convert, text="  Video Convert  ")
-        inner.add(self.tab_compress, text="  Video Compress  ")
-        self.build_convert_tab()
-        self.build_compress_tab()
-
-        # bottom: info line + stop/update buttons + status + log
-        bottom = ttk.Frame(self.root, padding=(8, 0, 8, 4))
-        bottom.pack(fill="both", expand=True)
-
-        # info line (speed / ETA / MB) — highlighted, shown above buttons
-        self.info_var = tk.StringVar(value="")
-        ttk.Label(bottom, textvariable=self.info_var,
+        # one message line for everything: starting, progress, done, errors
+        self.info_var = tk.StringVar(value="Ready")
+        ttk.Label(bottom, textvariable=self.info_var, wraplength=650, justify="left",
                   foreground="#cc2200", font=("", 10, "bold")).pack(anchor="w", pady=(2, 0))
 
         row = ttk.Frame(bottom)
-        row.pack(fill="x", pady=(4, 0))
+        row.pack(fill="x", pady=(4, 2))
 
         # Stop button — pure red bg + pure white bold text
         self.stop_btn = tk.Button(
@@ -339,39 +425,115 @@ class App:
         self.stop_btn.pack(side="left")
 
         tk.Button(
-            row, text="Clear Log", command=self._clear_log,
+            row, text="Show Log", command=self.show_log,
             bg="#2471a3", fg="white", activebackground="#1a5276", activeforeground="white",
             font=("", 9, "bold"), relief="raised", overrelief="sunken", bd=2, padx=12, pady=3,
         ).pack(side="left", padx=8)
 
         ttk.Button(row, text="Update Tools", command=self.update_tools).pack(side="right")
 
-        self.status = tk.StringVar(value="Ready")
-        status_row = ttk.Frame(bottom)
-        status_row.pack(fill="x", pady=(2, 1))
-        ttk.Label(status_row, textvariable=self.status, font=("", 9)).pack(side="left")
+        self.build_log_window()
 
-        self._log_expanded = False
-        self._expand_btn = ttk.Button(status_row, text="▼ Expand Log",
-                                      command=self._toggle_log)
-        self._expand_btn.pack(side="right")
+        main = ttk.Notebook(self.root)
+        main.pack(side="top", fill="both", expand=True, padx=8, pady=(6, 4))
 
-        # log box — collapsed by default (2 lines), expand on demand
-        self.log = tk.Text(bottom, height=2, wrap="word", state="disabled",
-                           font=("Consolas", 9), relief="solid", bd=2)
-        self.log.pack(fill="x", pady=(0, 6))
+        self.tab_dl = ttk.Frame(main, padding=6)
+        self.tab_conv = ttk.Frame(main, padding=6)
+        main.add(self.tab_dl, text="  Download  ")
+        main.add(self.tab_conv, text="  Convert  ")
 
-        footer = ttk.Frame(self.root, padding=(8, 2, 8, 6))
-        footer.pack(fill="x")
-        ttk.Label(footer, text="Built by Utkarsh  ·  © 2026",
-                  font=("", 10, "bold"), foreground="#1a6fcc").pack(side="right")
-        ttk.Label(footer, text="Media Tool — Made by Utkarsh",
-                  font=("", 9), foreground="#555").pack(side="left")
+        self.build_download_tab()
+
+        self.out_folder = tk.StringVar(value="")   # blank = next to the original file
+        inner = ttk.Notebook(self.tab_conv)
+        inner.pack(fill="both", expand=True)
+        self.tab_convert = self.build_page(inner, "  Video Convert  ", "Convert", self.start_convert)
+        self.tab_compress = self.build_page(inner, "  Video Compress  ", "Compress", self.start_compress)
+        self.build_convert_tab()
+        self.build_compress_tab()
+
+        self.root.bind_all("<MouseWheel>", self.on_mousewheel)
+
+    def build_page(self, notebook, title, action, command):
+        """A tab with its action button always visible and the rest scrollable."""
+        page = ttk.Frame(notebook)
+        notebook.add(page, text=title)
+        ttk.Button(page, text=action, command=command).pack(side="bottom", pady=6, ipadx=20, ipady=3)
+        return self.scrollable(page)
+
+    def scrollable(self, parent):
+        """Frame with a vertical scrollbar that appears only when the window is too short."""
+        canvas = tk.Canvas(parent, highlightthickness=0, bd=0)
+        bar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        body = ttk.Frame(canvas, padding=10)
+        window = canvas.create_window((0, 0), window=body, anchor="nw")
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+
+        def refresh(_event=None):
+            need, have = body.winfo_reqheight(), canvas.winfo_height()
+            height, width = max(need, have), canvas.winfo_width()
+            canvas.itemconfigure(window, width=width, height=height)
+            canvas.configure(scrollregion=(0, 0, width, height))
+            if need > have:
+                if not bar.winfo_manager():
+                    bar.pack(side="right", fill="y", before=canvas)
+            else:
+                bar.pack_forget()
+                canvas.yview_moveto(0)
+
+        canvas.bind("<Configure>", refresh)
+        body.bind("<Configure>", refresh)
+        self._scroll_areas.append((canvas, bar))
+        return body
+
+    def on_mousewheel(self, event):
+        """Scroll the tab under the mouse (link boxes and lists scroll themselves)."""
+        try:
+            widget = self.root.winfo_containing(event.x_root, event.y_root)
+        except (KeyError, tk.TclError):
+            return
+        if widget is None or widget.winfo_class() in ("Text", "Listbox", "TCombobox"):
+            return
+        while widget is not None:
+            for canvas, bar in self._scroll_areas:
+                if widget is canvas:
+                    if bar.winfo_manager():
+                        canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+                    return
+            widget = widget.master
+
+    def build_log_window(self):
+        """The log lives in its own window; hidden until 'Show Log' is pressed."""
+        self.log_win = tk.Toplevel(self.root)
+        self.log_win.withdraw()
+        self.log_win.title("Media Tool - Log")
+        self.log_win.geometry("720x380")
+        self.log_win.protocol("WM_DELETE_WINDOW", self.log_win.withdraw)
+
+        tk.Button(
+            self.log_win, text="Clear Log", command=self._clear_log,
+            bg="#2471a3", fg="white", activebackground="#1a5276", activeforeground="white",
+            font=("", 9, "bold"), relief="raised", overrelief="sunken", bd=2, padx=12, pady=3,
+        ).pack(side="bottom", anchor="w", padx=8, pady=6)
+
+        frame = ttk.Frame(self.log_win, padding=(8, 8, 8, 0))
+        frame.pack(fill="both", expand=True)
+        self.log = tk.Text(frame, wrap="word", state="disabled",
+                           font=("Consolas", 9), relief="solid", bd=1)
+        sb = ttk.Scrollbar(frame, command=self.log.yview)
+        self.log.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.log.pack(side="left", fill="both", expand=True)
+
+    def show_log(self):
+        self.log_win.deiconify()
+        self.log_win.lift()
 
     def build_file_list(self, parent):
         frame = ttk.Frame(parent)
         frame.pack(fill="both", expand=True)
-        box = tk.Listbox(frame, selectmode="extended", height=6)
+        box = tk.Listbox(frame, selectmode="extended", height=4)
         sb = ttk.Scrollbar(frame, command=box.yview)
         box.configure(yscrollcommand=sb.set)
         box.pack(side="left", fill="both", expand=True)
@@ -398,24 +560,24 @@ class App:
         self.dl_folder = tk.StringVar(value=os.path.join(APP_DIR, "downloads"))
         self.yt_custom_name = tk.StringVar()
         self.other_custom_name = tk.StringVar()
+        self.threads = tk.StringVar(value=DOWNLOAD_THREADS)
+        self.threads_label = tk.StringVar(value=f"Multi-threading: {DOWNLOAD_THREADS}  ▾")
 
         nb = ttk.Notebook(self.tab_dl)
         nb.pack(fill="both", expand=True)
-        yt = ttk.Frame(nb, padding=10)
-        other = ttk.Frame(nb, padding=10)
-        nb.add(yt, text="  YouTube  ")
-        nb.add(other, text="  Other sites  ")
+        yt = self.build_page(nb, "  YouTube  ", "Download", self.start_youtube)
+        other = self.build_page(nb, "  Other sites  ", "Download", self.start_other)
 
         # ---- YouTube
-        ttk.Label(yt, text="Paste YouTube links (video or playlist), one per line:").pack(anchor="w")
-        self.url_text = tk.Text(yt, height=6, wrap="none")
+        ttk.Label(yt, text="Paste YouTube links (video or playlist):").pack(anchor="w")
+        self.url_text = tk.Text(yt, height=4, wrap="none")
         self.url_text.pack(fill="x", pady=4)
         self._add_paste_menu(self.url_text)
         ttk.Button(yt, text="Clear",
                    command=lambda: self.url_text.delete("1.0", "end")).pack(anchor="w")
 
         opts = ttk.LabelFrame(yt, text="Options", padding=8)
-        opts.pack(fill="x", pady=10)
+        opts.pack(fill="x", pady=6)
 
         self.dl_mode = tk.StringVar(value="video")
         r1 = ttk.Frame(opts)
@@ -440,20 +602,18 @@ class App:
                   foreground="gray").pack(anchor="w")
 
         self.build_folder_row(yt)
-        ttk.Button(yt, text="Download",
-                   command=self.start_youtube).pack(pady=14, ipadx=20, ipady=4)
 
         # ---- Other sites
-        ttk.Label(other, text="Paste links from any other site (Instagram, Facebook, X, Reddit, ...), "
-                              "one per line:").pack(anchor="w")
-        self.other_text = tk.Text(other, height=6, wrap="none")
+        ttk.Label(other, text="Paste links from any other site (Instagram, Facebook, X, Reddit, ...):"
+                  ).pack(anchor="w")
+        self.other_text = tk.Text(other, height=4, wrap="none")
         self.other_text.pack(fill="x", pady=4)
         self._add_paste_menu(self.other_text)
         ttk.Button(other, text="Clear",
                    command=lambda: self.other_text.delete("1.0", "end")).pack(anchor="w")
 
         oopts = ttk.LabelFrame(other, text="Media type", padding=8)
-        oopts.pack(fill="x", pady=10)
+        oopts.pack(fill="x", pady=6)
         self.other_media = ttk.Combobox(oopts, values=[m[0] for m in OTHER_MEDIA],
                                         state="readonly", width=46)
         self.other_media.current(0)
@@ -469,8 +629,6 @@ class App:
                   foreground="gray").pack(anchor="w")
 
         self.build_folder_row(other)
-        ttk.Button(other, text="Download",
-                   command=self.start_other).pack(pady=14, ipadx=20, ipady=4)
 
     def build_folder_row(self, parent):
         r = ttk.Frame(parent)
@@ -478,6 +636,33 @@ class App:
         ttk.Label(r, text="Save to:").pack(side="left")
         ttk.Entry(r, textvariable=self.dl_folder).pack(side="left", fill="x", expand=True, padx=6)
         ttk.Button(r, text="Browse...", command=self.pick_folder).pack(side="left")
+        self.build_thread_button(parent)
+
+    def build_thread_button(self, parent):
+        """Dropdown button: click -> pick 2/4/8/10/16 -> menu closes by itself."""
+        r = ttk.Frame(parent)
+        r.pack(fill="x", pady=(8, 0))
+        mb = ttk.Menubutton(r, textvariable=self.threads_label)
+        menu = tk.Menu(mb, tearoff=0)
+        for n in THREAD_CHOICES:
+            menu.add_command(label=str(n), command=lambda n=n: self.set_threads(n))
+        mb["menu"] = menu
+        mb.pack(side="left")
+        ttk.Label(r, text="Parallel parts per download (more = faster, up to your internet speed).",
+                  foreground="gray").pack(side="left", padx=8)
+
+    def build_output_row(self, parent):
+        r = ttk.Frame(parent)
+        r.pack(fill="x", pady=(6, 0))
+        ttk.Label(r, text="Save to:").pack(side="left")
+        ttk.Entry(r, textvariable=self.out_folder).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(r, text="Browse...", command=self.pick_output_folder).pack(side="left")
+        ttk.Label(parent, text="Leave blank to save next to the original file.",
+                  foreground="gray").pack(anchor="w")
+
+    def set_threads(self, n):
+        self.threads.set(str(n))
+        self.threads_label.set(f"Multi-threading: {n}  ▾")
 
     def build_convert_tab(self):
         t = self.tab_convert
@@ -498,9 +683,18 @@ class App:
         self.conv_speed.current(2)   # Normal
         self.conv_speed.pack(side="left", padx=6)
 
-        ttk.Label(t, text="Converted file is saved in the same folder as the original (with _converted suffix).",
-                  foreground="gray").pack(anchor="w")
-        ttk.Button(t, text="Convert", command=self.start_convert).pack(pady=10, ipadx=20, ipady=4)
+        row3 = ttk.Frame(t)
+        row3.pack(fill="x", pady=(0, 2))
+        self.conv_start = tk.StringVar()
+        self.conv_end = tk.StringVar()
+        ttk.Label(row3, text="Start time (optional):").pack(side="left")
+        ttk.Entry(row3, textvariable=self.conv_start, width=10).pack(side="left", padx=(6, 14))
+        ttk.Label(row3, text="End time (optional):").pack(side="left")
+        ttk.Entry(row3, textvariable=self.conv_end, width=10).pack(side="left", padx=6)
+        ttk.Label(t, text="Format: HH:MM:SS, MM:SS or seconds. Blank start = from the beginning, "
+                          "blank end = till the end.", foreground="gray").pack(anchor="w")
+
+        self.build_output_row(t)
 
     def build_compress_tab(self):
         t = self.tab_compress
@@ -530,15 +724,30 @@ class App:
         self.comp_speed.current(2)   # Normal
         self.comp_speed.grid(row=3, column=1, padx=6)
 
-        ttk.Label(t, text='Output saved next to original as "name_compressed.mp4".',
-                  foreground="gray").pack(anchor="w")
-        ttk.Button(t, text="Compress", command=self.start_compress).pack(pady=10, ipadx=20, ipady=4)
+        self.build_output_row(t)
 
     # ------------------------------------------------------- small actions
     def pick_folder(self):
         folder = filedialog.askdirectory(title="Choose download folder")
         if folder:
             self.dl_folder.set(folder)
+
+    def pick_output_folder(self):
+        folder = filedialog.askdirectory(title="Choose output folder")
+        if folder:
+            self.out_folder.set(folder)
+
+    def output_folder(self):
+        """Chosen folder (created if needed), "" for 'next to the original', None if unusable."""
+        folder = self.out_folder.get().strip().strip('"')
+        if folder:
+            folder = os.path.abspath(folder)
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except OSError as e:
+                messagebox.showerror("Folder not usable", f"Could not use this folder:\n\n{e}")
+                return None
+        return folder
 
     def say(self, text):
         self.q.put(("log", text))
@@ -551,6 +760,7 @@ class App:
 
     def stop(self):
         self.stop_flag = True
+        self.info_var.set("⏳ Stopping...")
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
 
@@ -558,18 +768,6 @@ class App:
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
-
-    def _toggle_log(self):
-        if self._log_expanded:
-            self.log.configure(height=2)
-            self.log.pack_configure(fill="x", expand=False)
-            self._expand_btn.configure(text="▼ Expand Log")
-            self._log_expanded = False
-        else:
-            self.log.configure(height=12)
-            self.log.pack_configure(fill="both", expand=True)
-            self._expand_btn.configure(text="▲ Collapse Log")
-            self._log_expanded = True
 
     @staticmethod
     def _add_paste_menu(widget):
@@ -592,8 +790,7 @@ class App:
     def open_console(self, cmds, what):
         """CMD Mode: run commands in a real console window."""
         if run_in_console(cmds):
-            self.status.set(f"{what} started in a CMD window.")
-            self.info_var.set("")
+            self.info_var.set(f"{what} started in a CMD window.")
         else:
             messagebox.showerror("Console not available",
                                  "Could not open a console window. Switch to UI Mode instead.")
@@ -632,9 +829,7 @@ class App:
                     self.log.insert("end", val + "\n")
                     self.log.see("end")
                     self.log.configure(state="disabled")
-                elif kind == "status":
-                    self.status.set(val)
-                elif kind == "info":
+                elif kind in ("status", "info"):
                     self.info_var.set(val)
                 elif kind == "done":
                     self.busy = False
@@ -650,7 +845,7 @@ class App:
             return
         self.busy = True
         self.stop_flag = False
-        self.info_var.set("")
+        self.info_var.set("⏳ Starting, please wait...")
         self._set_stop_state(True)
         threading.Thread(target=self.guard, args=(target, args), daemon=True).start()
 
@@ -659,10 +854,9 @@ class App:
             target(*args)
         except Exception as e:
             self.say(f"ERROR: {e}")
-            self.q.put(("status", "Failed"))
+            self.q.put(("status", "⚠ Failed. Click Show Log for details."))
         finally:
             self.q.put(("done", None))
-            self.q.put(("info", ""))
 
     def stream(self, cmd, on_line):
         self.proc = subprocess.Popen(
@@ -725,7 +919,7 @@ class App:
         live = self.mode.get() == "ui"
         cname = self.yt_custom_name.get().strip()
         cmd = build_youtube_cmd(ytd, ffmpeg, folder, urls, self.dl_mode.get(),
-                                self.dl_quality.get(), True, live, cname)
+                                self.dl_quality.get(), True, live, cname, self.threads.get())
         if live:
             self.start_job(self.do_download, cmd, folder)
         else:
@@ -746,7 +940,8 @@ class App:
         folder = self.download_folder()
         live = self.mode.get() == "ui"
         cname = self.other_custom_name.get().strip()
-        cmd = build_other_cmd(ytd, ffmpeg, folder, urls, self.other_media.current(), live, cname)
+        cmd = build_other_cmd(ytd, ffmpeg, folder, urls, self.other_media.current(), live, cname,
+                              self.threads.get())
         if live:
             self.start_job(self.do_download, cmd, folder)
         else:
@@ -770,20 +965,27 @@ class App:
                 self.q.put(("info",
                             f"📥  {dl_str} of {total_val} {total_unit} ({pct_s}%)"
                             f"  |  Speed: {speed}  |  ETA: {eta}"))
-                self.q.put(("status", line.replace("[download]", "").strip()))
             elif pct_simple.search(line):
-                self.q.put(("status", line.replace("[download]", "").strip()))
+                self.q.put(("status", "Downloading: " + line.replace("[download]", "").strip()))
             elif line.strip():
                 self.say(line)
+                self.q.put(("status", "⏳ " + line.strip()[:90]))   # show latest activity
 
-        self.q.put(("status", "Starting download..."))
+        self.q.put(("status", "⏳ Starting download..."))
+        try:
+            before = set(os.listdir(folder))
+        except OSError:
+            before = set()
         code = self.stream(cmd, on_line)
+        if not self.stop_flag:
+            for old, new in fix_missing_extensions(folder, before):
+                self.say(f"Added missing extension: {new}")
         if self.stop_flag:
-            self.q.put(("status", "Stopped"))
+            self.q.put(("status", "⛔ Stopped"))
         elif code == 0:
-            self.q.put(("status", f"Done. Saved in: {folder}"))
+            self.q.put(("status", f"✅ Done. Saved in: {folder}"))
         else:
-            self.q.put(("status", "Finished with errors (see log)"))
+            self.q.put(("status", "⚠ Finished with errors. Click Show Log for details."))
 
     # ------------------------------------------------------ convert/compress
     def start_convert(self):
@@ -799,10 +1001,26 @@ class App:
         ext, args_fn = CONVERT[name]
         preset = SPEED_PRESETS[self.conv_speed.current()]
         args = args_fn(preset)
-        jobs = []
+        try:
+            start = parse_time(self.conv_start.get())
+            end = parse_time(self.conv_end.get())
+        except ValueError as e:
+            messagebox.showwarning("Invalid time",
+                                   f"'{e}' is not a valid time.\n\nUse HH:MM:SS, MM:SS or seconds.")
+            return
+        if end is not None and end <= (start or 0):
+            messagebox.showwarning("Invalid time", "End time must be later than start time.")
+            return
+        folder = self.output_folder()
+        if folder is None:
+            return
+        trim = (start, end)
+        trimmed = bool(start) or end is not None
+        jobs, taken = [], set()
         for src in files:
-            base = os.path.splitext(src)[0] + "_converted"
-            jobs.append((src, unique_path(base, ext), args, name == FIRST_PRESET, preset))
+            # re-encode (no stream copy) when trimming, so the cut is frame-accurate
+            jobs.append((src, output_path(src, folder, "_converted", ext, taken), args,
+                         name == FIRST_PRESET and not trimmed, preset, trim))
         self.dispatch_jobs(jobs)
 
     def start_compress(self):
@@ -829,7 +1047,12 @@ class App:
             args += ["-vf", f"scale=-2:min({h}\\,ih)"]
         args += AAC_LQ + ["-movflags", "+faststart"]
 
-        jobs = [(src, unique_path(os.path.splitext(src)[0] + "_compressed", "mp4"), args, False, preset)
+        folder = self.output_folder()
+        if folder is None:
+            return
+        taken = set()
+        jobs = [(src, output_path(src, folder, "_compressed", "mp4", taken), args, False, preset,
+                 (None, None))
                 for src in files]
         self.dispatch_jobs(jobs)
 
@@ -840,9 +1063,10 @@ class App:
             return
         ffmpeg = find_tool("ffmpeg")
         cmds = []
-        for src, out, args, allow_copy, _preset in jobs:
+        for src, out, args, allow_copy, _preset, trim in jobs:
             use_args, _ = resolve_ffmpeg_args(args, allow_copy, probe(src))
-            cmds.append([ffmpeg, "-hide_banner", "-n", "-i", src] + use_args + [out])
+            cmds.append([ffmpeg, "-hide_banner", "-n"] + trim_input_args(trim)
+                        + ["-i", src] + use_args + [out])
         self.open_console(cmds, "Conversion")
 
     def run_jobs(self, jobs):
@@ -855,7 +1079,7 @@ class App:
         size_re = re.compile(r"total_size=(\d+)")
         speed_re = re.compile(r"speed=([\d.]+)x")
 
-        for i, (src, out, args, allow_copy, preset) in enumerate(jobs):
+        for i, (src, out, args, allow_copy, preset, trim) in enumerate(jobs):
             if self.stop_flag:
                 break
 
@@ -873,14 +1097,22 @@ class App:
             except OSError:
                 src_size = 0
 
-            cmd = ([ffmpeg, "-hide_banner", "-loglevel", "warning", "-n", "-i", src]
+            cmd = ([ffmpeg, "-hide_banner", "-loglevel", "warning", "-n"]
+                   + trim_input_args(trim) + ["-i", src]
                    + use_args
                    + ["-progress", "pipe:1", "-nostats", out])
             dur = info["duration"]
+            trimmed = bool(trim[0]) or trim[1] is not None
+            if trimmed:
+                # length of the selected part only (used for percentage and ETA)
+                t_end = min(trim[1], dur) if (trim[1] is not None and dur) else (trim[1] or dur)
+                dur = max(t_end - (trim[0] or 0), 0)
 
             job_state = {"cur_size": 0, "cur_speed": "", "elapsed_s": 0.0}
 
-            def on_line(line, dur=dur, state=job_state, src_size=src_size):
+            tag = f"[{i + 1}/{total}] " if total > 1 else ""
+
+            def on_line(line, dur=dur, state=job_state, src_size=src_size, trimmed=trimmed, tag=tag):
                 tm = time_re.match(line)
                 sm = size_re.match(line)
                 spm = speed_re.match(line)
@@ -896,10 +1128,20 @@ class App:
                     written = state["cur_size"]
                     speed_str = state["cur_speed"] or "..."
 
-                    if src_size > 0 and written > 0:
-                        pct = min(written / src_size * 100, 100.0)
-                        size_info = (f"{fmt_bytes(written)} of {fmt_bytes(src_size)} converted "
-                                     f"({pct:.1f}%)")
+                    if dur and elapsed_s > 0 and written > 0:
+                        # percentage from video TIME (output size can be bigger or smaller
+                        # than the source, so size-based percentage would be wrong)
+                        pct = min(elapsed_s / dur * 100, 100.0)
+                        if pct >= 3:
+                            est = written / pct * 100
+                            size_info = (f"{fmt_bytes(written)} of ~{fmt_bytes(est)} converted "
+                                         f"({pct:.1f}%)")
+                        else:
+                            size_info = f"{fmt_bytes(written)} converted ({pct:.1f}%)"
+                    elif src_size > 0 and written > 0:
+                        # no duration available: cap at 99% so it never claims "done" early
+                        pct = min(written / src_size * 100, 99.0)
+                        size_info = f"{fmt_bytes(written)} converted ({pct:.0f}%+)"
                     elif written > 0:
                         size_info = f"{fmt_bytes(written)} converted"
                     else:
@@ -911,7 +1153,7 @@ class App:
                         eta_s = -1
 
                     self.q.put(("info",
-                                f"⚙️  {size_info}  |  Speed: {speed_str}  |  ETA: {fmt_eta(eta_s)}"))
+                                f"⚙️  {tag}{size_info}  |  Speed: {speed_str}  |  ETA: {fmt_eta(eta_s)}"))
                 elif line.strip() and not re.match(r"^\w+=", line):
                     self.say(line)
 
@@ -931,8 +1173,13 @@ class App:
             else:
                 self.say(f"FAILED: {fname}")
 
-        self.q.put(("status",
-                    "Stopped" if self.stop_flag else f"Finished: {ok}/{total} file(s) done"))
+        if self.stop_flag:
+            msg = "⛔ Stopped"
+        elif ok == total:
+            msg = f"✅ Done: {ok}/{total} file(s). Saved in: {os.path.dirname(jobs[-1][1])}"
+        else:
+            msg = f"⚠ Finished: {ok}/{total} file(s) done. Click Show Log for details."
+        self.q.put(("status", msg))
 
 
 def main():
